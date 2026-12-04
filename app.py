@@ -1,219 +1,148 @@
-from flask import Flask, render_template, request, jsonify, Response
-from flask_cors import CORS
+from __future__ import annotations
+
+from pathlib import Path
+import time
+
 import cv2
-import numpy as np
-import joblib
-from datetime import datetime
-import threading
-import base64
-from io import BytesIO
+import streamlit as st
 
-app = Flask(__name__)
-CORS(app)
+from src.alarm import AudioAlarm
+from src.detection import DrowsinessConfig, DrowsinessDetector
+from src.facial_landmarks import FaceMeshAnalyzer
 
-# --- LOAD MODEL AND SCALER ---
-try:
-    model = joblib.load('Dataset/drowsiness_model.pkl')
-    scaler = joblib.load('Dataset/scaler.pkl')
-    print("✓ Model loaded successfully!")
-except Exception as e:
-    print(f"Error loading model: {e}")
-    model = None
-    scaler = None
+st.set_page_config(
+    page_title="Driver Drowsiness Protection System",
+    page_icon="🚗",
+    layout="wide",
+)
 
-# --- CONFIGURATION ---
-face_cascade = cv2.CascadeClassifier(cv2.data.haarcascades + 'haarcascade_frontalface_default.xml')
-eye_cascade = cv2.CascadeClassifier(cv2.data.haarcascades + 'haarcascade_eye.xml')
 
-# Alert settings
-DROWSY_THRESHOLD = 3
-drowsy_counter = 0
-alert_active = False
+@st.cache_resource
+def load_resources(model_path: str, alarm_path: str):
+    detector = DrowsinessDetector(model_path=Path(model_path))
+    face_mesh = FaceMeshAnalyzer()
+    alarm = AudioAlarm(alarm_path)
+    return detector, face_mesh, alarm
 
-# Thresholds
-EAR_THRESHOLD = 0.21
-MAR_THRESHOLD = 0.55
 
-# Global state
-detection_state = {
-    'status': 'No Face Detected',
-    'ear': 0.25,
-    'mar': 0.3,
-    'drowsy_counter': 0,
-    'is_drowsy': False,
-    'ml_probability': 0.0,
-    'drowsy_reason': '',
-    'fps': 0,
-    'alert_triggered': False,
-    'timestamp': datetime.now().isoformat()
-}
+def main():
+    st.title("🚗 Driver Drowsiness Protection System")
+    st.caption("Real-time eye closure, yawning, and CNN-based drowsiness monitoring.")
 
-def calculate_ear_simple(eye_region):
-    if eye_region is None or eye_region.size == 0:
-        return 0.25
-    height, width = eye_region.shape[:2]
-    if width == 0:
-        return 0.25
-    return height / width
+    model_path = Path("models/drowsiness_model.keras")
+    alarm_path = Path("assets/alarm.wav")
 
-def calculate_mar_simple(mouth_region):
-    if mouth_region is None or mouth_region.size == 0:
-        return 0.3
-    height, width = mouth_region.shape[:2]
-    if width == 0:
-        return 0.3
-    return height / width
+    with st.sidebar:
+        st.header("Settings")
+        camera_index = st.number_input("Camera Index", min_value=0, max_value=5, value=0, step=1)
+        ear_threshold = st.slider("EAR Threshold", min_value=0.10, max_value=0.40, value=0.25, step=0.01)
+        mar_threshold = st.slider("MAR Threshold", min_value=0.30, max_value=0.90, value=0.58, step=0.01)
+        drowsy_frames = st.slider("Drowsy Frames Required", min_value=3, max_value=30, value=10, step=1)
+        show_landmarks = st.checkbox("Show Facial Landmarks", value=False)
+        enable_alarm = st.checkbox("Enable Audio Alarm", value=True)
 
-def process_frame(frame):
-    global drowsy_counter, alert_active
-    
-    frame = cv2.flip(frame, 1)
-    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-    
-    faces = face_cascade.detectMultiScale(gray, 1.3, 5)
-    
-    detection_state['status'] = 'No Face Detected'
-    detection_state['ear'] = 0.25
-    detection_state['mar'] = 0.3
-    detection_state['is_drowsy'] = False
-    detection_state['drowsy_reason'] = ''
-    detection_state['ml_probability'] = 0.0
-    
-    for (x, y, w, h) in faces:
-        cv2.rectangle(frame, (x, y), (x+w, y+h), (255, 0, 0), 2)
-        
-        face_roi = gray[y:y+h, x:x+w]
-        
-        eyes = eye_cascade.detectMultiScale(face_roi[0:h//2, :], 1.1, 3)
-        
-        ear_values = []
-        for (ex, ey, ew, eh) in eyes[:2]:
-            eye_region = face_roi[ey:ey+eh, ex:ex+ew]
-            ear_values.append(calculate_ear_simple(eye_region))
-            cv2.rectangle(frame, (x+ex, y+ey), (x+ex+ew, y+ey+eh), (0, 255, 0), 1)
-        
-        if len(ear_values) > 0:
-            ear = np.mean(ear_values)
-        else:
-            ear = 0.25
-        
-        mouth_region = face_roi[h//2:, :]
-        mar = calculate_mar_simple(mouth_region)
-        
-        ear = max(0.1, min(0.5, ear))
-        mar = max(0.1, min(1.0, mar))
-        
-        detection_state['ear'] = float(ear)
-        detection_state['mar'] = float(mar)
-        
-        if model and scaler:
-            features = scaler.transform([[ear, mar]])
-            ml_prediction = model.predict(features)[0]
-            probability = model.predict_proba(features)[0]
-            detection_state['ml_probability'] = float(probability[1] * 100)
-        else:
-            ml_prediction = 0
-        
-        eyes_closed = ear < EAR_THRESHOLD
-        mouth_open = mar > MAR_THRESHOLD
-        
-        is_drowsy = ml_prediction == 1 or eyes_closed or mouth_open
-        
-        if is_drowsy:
-            drowsy_counter += 1
-            
-            reasons = []
-            if eyes_closed:
-                reasons.append("EYES CLOSED")
-            if mouth_open:
-                reasons.append("YAWNING")
-            if ml_prediction == 1 and not reasons:
-                reasons.append("ML DETECTED")
-            
-            drowsy_reason = " + ".join(reasons) if reasons else "DROWSY"
-            detection_state['drowsy_reason'] = drowsy_reason
-            detection_state['status'] = f"DROWSY! ({drowsy_reason})"
-            detection_state['is_drowsy'] = True
-            color = (0, 0, 255)
-        else:
-            drowsy_counter = 0
-            detection_state['status'] = "ALERT"
-            detection_state['is_drowsy'] = False
-            alert_active = False
-            color = (0, 255, 0)
-        
-        detection_state['drowsy_counter'] = drowsy_counter
-        
-        if drowsy_counter >= DROWSY_THRESHOLD and not alert_active:
-            alert_active = True
-            detection_state['alert_triggered'] = True
-        else:
-            detection_state['alert_triggered'] = False
-        
-        status_box_height = 50
-        cv2.rectangle(frame, (x, y-status_box_height), (x+w, y), color, -1)
-        cv2.putText(frame, detection_state['status'], (x+5, y-20), 
-                   cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 2)
-        
-        metrics_y = y + h + 30
-        ear_color = (0, 0, 255) if eyes_closed else (0, 255, 0)
-        mar_color = (0, 0, 255) if mouth_open else (0, 255, 0)
-        
-        cv2.putText(frame, f"EAR: {ear:.3f}", (x, metrics_y), 
-                   cv2.FONT_HERSHEY_SIMPLEX, 0.5, ear_color, 2)
-        cv2.putText(frame, f"MAR: {mar:.3f}", (x, metrics_y+25), 
-                   cv2.FONT_HERSHEY_SIMPLEX, 0.5, mar_color, 2)
-        cv2.putText(frame, f"ML: {detection_state['ml_probability']:.1f}%", (x, metrics_y+50), 
-                   cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1)
-        
-        break
-    
-    detection_state['timestamp'] = datetime.now().isoformat()
-    return frame
+        if "monitoring" not in st.session_state:
+            st.session_state.monitoring = False
 
-def generate_frames():
-    cap = cv2.VideoCapture(0)
-    
-    if not cap.isOpened():
-        print("Error: Could not open webcam")
+        col_start, col_stop = st.columns(2)
+        if col_start.button("Start", use_container_width=True, type="primary"):
+            st.session_state.monitoring = True
+        if col_stop.button("Stop", use_container_width=True):
+            st.session_state.monitoring = False
+
+    if not model_path.exists():
+        st.error(f"Model not found at `{model_path}`. Train it first using `python train.py`.")
         return
-    
-    while True:
-        ret, frame = cap.read()
-        if not ret:
-            break
-        
-        frame = process_frame(frame)
-        
-        # Encode frame to JPEG
-        _, buffer = cv2.imencode('.jpg', frame)
-        frame_data = buffer.tobytes()
-        
-        yield (b'--frame\r\n'
-               b'Content-Type: image/jpeg\r\n'
-               b'Content-Length: ' + str(len(frame_data)).encode() + b'\r\n\r\n' 
-               + frame_data + b'\r\n')
 
-@app.route('/')
-def index():
-    return render_template('index.html')
+    detector, face_mesh_analyzer, alarm = load_resources(str(model_path), str(alarm_path))
+    detector.config = DrowsinessConfig(
+        ear_threshold=ear_threshold,
+        mar_threshold=mar_threshold,
+        drowsy_frames_required=drowsy_frames,
+        closed_class_index=detector.config.closed_class_index,
+        yawn_class_index=detector.config.yawn_class_index,
+    )
 
-@app.route('/video_feed')
-def video_feed():
-    return Response(generate_frames(),
-                    mimetype='multipart/x-mixed-replace; boundary=frame')
+    video_col, metrics_col = st.columns([2, 1])
+    with video_col:
+        frame_placeholder = st.empty()
+    with metrics_col:
+        status_placeholder = st.empty()
+        ear_metric = st.empty()
+        mar_metric = st.empty()
+        conf_metric = st.empty()
+        counter_metric = st.empty()
+        fps_metric = st.empty()
 
-@app.route('/api/detection-state')
-def get_detection_state():
-    return jsonify(detection_state)
+    if not st.session_state.monitoring:
+        alarm.stop()
+        detector.reset()
+        frame_placeholder.info("Click **Start** in the sidebar to begin webcam monitoring.")
+        status_placeholder.metric("Status", "IDLE")
+        return
 
-@app.route('/api/start')
-def start_detection():
-    return jsonify({'status': 'Detection started'})
+    cap = cv2.VideoCapture(int(camera_index))
+    if not cap.isOpened():
+        st.error(f"Could not open webcam at index {camera_index}.")
+        st.session_state.monitoring = False
+        return
 
-@app.route('/api/stop')
-def stop_detection():
-    return jsonify({'status': 'Detection stopped'})
+    try:
+        while st.session_state.monitoring:
+            start = time.perf_counter()
+            ret, frame = cap.read()
+            if not ret:
+                st.warning("Failed to read frame from webcam.")
+                break
 
-if __name__ == '__main__':
-    app.run(debug=True, host='0.0.0.0', port=5000)
+            frame = cv2.flip(frame, 1)
+            landmarks = face_mesh_analyzer.detect(frame)
+
+            if landmarks is not None:
+                result = detector.analyze_frame(frame, landmarks, face_mesh_analyzer)
+                status = result["status"]
+                ear = result["ear"]
+                mar = result["mar"]
+                confidence = result["confidence"]
+                alarm_on = result["alarm"]
+
+                if enable_alarm and alarm_on:
+                    alarm.play()
+                else:
+                    alarm.stop()
+
+                if show_landmarks:
+                    frame = face_mesh_analyzer.draw_landmarks(frame, landmarks)
+            else:
+                status = "NO FACE"
+                ear = 0.0
+                mar = 0.0
+                confidence = 0.0
+                detector.reset()
+                alarm.stop()
+
+            fps = 1.0 / max(time.perf_counter() - start, 1e-6)
+            rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            frame_placeholder.image(rgb_frame, channels="RGB", use_container_width=True)
+
+            if status == "DROWSY":
+                status_placeholder.error(f"Status: {status} ⚠️")
+            elif status == "WARNING":
+                status_placeholder.warning(f"Status: {status}")
+            elif status == "NO FACE":
+                status_placeholder.info("Status: NO FACE")
+            else:
+                status_placeholder.success(f"Status: {status}")
+
+            ear_metric.metric("Eye Aspect Ratio (EAR)", f"{ear:.3f}")
+            mar_metric.metric("Mouth Aspect Ratio (MAR)", f"{mar:.3f}")
+            conf_metric.metric("Model Confidence", f"{confidence:.1f}%")
+            counter_metric.metric("Drowsy Frames", f"{detector.state.drowsy_frames} / {drowsy_frames}")
+            fps_metric.metric("FPS", f"{fps:.1f}")
+    finally:
+        cap.release()
+        alarm.stop()
+
+
+if __name__ == "__main__":
+    main()
